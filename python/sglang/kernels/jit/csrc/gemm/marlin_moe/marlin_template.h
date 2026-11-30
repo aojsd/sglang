@@ -413,10 +413,13 @@ __global__ void Marlin(
 
   constexpr bool has_act_order = group_blocks == 0;
 #ifdef SGL_MARLIN_MOE_HOST_COPY
+  // A scale group wider than a tile covers several tiles. The kernel fetches its scales with the first of
+  // those tiles only; the other tiles of the group bring weights but no scales.
+  constexpr int tiles_per_scale_group = div_ceil(group_blocks, thread_k_blocks);
   static_assert(
-      w_type == host::kFE2M1f && group_blocks > 0 && group_blocks <= thread_k_blocks && !kIsEP && !kHasBias &&
-          kExpertIdsAreSorted,
-      "the fused host copy covers NVFP4 and MXFP4 experts with sorted ids");
+      (w_type == host::kFE2M1f || w_type == host::kU4B8) && group_blocks > 0 && stages % tiles_per_scale_group == 0 &&
+          !kIsEP && !kHasBias && kExpertIdsAreSorted,
+      "the fused host copy covers NVFP4, MXFP4 and symmetric 4-bit integer experts with sorted ids");
 #endif
 
   constexpr int pack_factor = 32 / w_type.size_bits();
@@ -1199,9 +1202,12 @@ __global__ void Marlin(
       for (int j = 0; j < b_thread_vecs; j++)
         dst[j] = sh_b_stage[b_sh_wr_delta * i + b_sh_wr + j];
     }
-    if (s_sh_wr_pred) {
+    // The stage holds scales only if its tile is the first of a scale group. Of the `lead` fetches from this
+    // stage on, div_ceil(lead, tiles_per_scale_group) fetched scales and moved s_gl_rd.
+    if (s_sh_wr_pred && pipe % tiles_per_scale_group == 0) {
       int4* dst = const_cast<int4*>(scales_slot_address);
-      dst[s_gl_rd - lead * s_gl_rd_delta * s_tb_groups] = (sh_s + s_sh_stage * pipe)[s_sh_wr];
+      dst[s_gl_rd - div_ceil(lead, tiles_per_scale_group) * s_gl_rd_delta * s_tb_groups] =
+          (sh_s + s_sh_stage * pipe)[s_sh_wr];
     }
   };
 
